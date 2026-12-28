@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
+### Fixed
+- Classic schedules: keep alternate-schedule evenings when a build crosses 00:00 UTC
 
 ## [26.17.0] - 2026-12-22
 ### Added
