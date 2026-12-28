@@ -395,11 +395,17 @@ public class PlayoutBuilder : IPlayoutBuilder
         CollectionItemsCache collectionItemsCache,
         CancellationToken cancellationToken)
     {
+        // Alternate schedules, fixed start times, and day-long build passes all follow the
+        // local calendar. A UTC timestamp at 00:00 is still the previous evening in zones
+        // behind UTC, so convert before using Date, DayOfWeek, or TimeOfDay.
+        playoutStart = playoutStart.ToLocalTime();
+        playoutFinish = playoutFinish.ToLocalTime();
+
         DateTimeOffset trimBefore = playoutStart.AddHours(-4);
         DateTimeOffset trimAfter = playoutFinish;
 
         DateTimeOffset start = playoutStart;
-        DateTimeOffset finish = playoutStart.Date.AddDays(1);
+        DateTimeOffset finish = NextLocalMidnight(playoutStart);
 
         // _logger.LogDebug(
         //     "Trim before: {TrimBefore}, Start: {Start}, Finish: {Finish}, PlayoutFinish: {PlayoutFinish}",
@@ -520,7 +526,7 @@ public class PlayoutBuilder : IPlayoutBuilder
         var random = new Random(playout.Seed);
 
         ProgramSchedule activeSchedule = AlternateScheduleSelector
-            .GetScheduleForDate(referenceData.ProgramScheduleAlternates, playoutStart)
+            .GetScheduleForDate(referenceData.ProgramScheduleAlternates, playoutStart.ToLocalTime())
             .Match(s => s.ProgramSchedule, referenceData.ProgramSchedule);
 
         if (activeSchedule.Items.Count == 0)
@@ -742,7 +748,7 @@ public class PlayoutBuilder : IPlayoutBuilder
         // removing any items scheduled past the start anchor
         // this could happen if the app was closed after scheduling items
         // but before saving the anchor
-        foreach (var item in referenceData.ExistingItems.Where(i => i.Start >= currentTime))
+        foreach (var item in referenceData.ExistingItems.Where(i => i.StartOffset >= currentTime))
         {
             result.ItemsToRemove.Add(item.Id);
         }
@@ -925,7 +931,7 @@ public class PlayoutBuilder : IPlayoutBuilder
         }
 
         ProgramSchedule activeScheduleAtAnchor = AlternateScheduleSelector
-            .GetScheduleForDate(referenceData.ProgramScheduleAlternates, playoutBuilderState.CurrentTime)
+            .GetScheduleForDate(referenceData.ProgramScheduleAlternates, playoutBuilderState.CurrentTime.ToLocalTime())
             .Match(s => s.ProgramSchedule, referenceData.ProgramSchedule);
 
         // if we ended in a different alternate schedule, fix the anchor data
@@ -946,7 +952,7 @@ public class PlayoutBuilder : IPlayoutBuilder
                 firstItem,
                 Option<ILogger>.Some(_logger));
 
-            if (playoutBuilderState.CurrentTime.TimeOfDay > TimeSpan.Zero)
+            if (playoutBuilderState.CurrentTime.ToLocalTime().TimeOfDay > TimeSpan.Zero)
             {
                 _logger.LogDebug(
                     "Playout build went beyond midnight ({Time}) into a different alternate schedule; this may cause issues with start times on the next day",
@@ -1156,6 +1162,12 @@ public class PlayoutBuilder : IPlayoutBuilder
         return collectionMediaItems.Find(c => c.Value.Count == 0).Map(c => c.Key);
     }
 
+    private static DateTimeOffset NextLocalMidnight(DateTimeOffset value)
+    {
+        DateTime localMidnight = value.ToLocalTime().Date.AddDays(1);
+        return new DateTimeOffset(localMidnight, TimeZoneInfo.Local.GetUtcOffset(localMidnight));
+    }
+
     private static PlayoutAnchor FindStartAnchor(
         Playout playout,
         DateTimeOffset start,
@@ -1163,13 +1175,15 @@ public class PlayoutBuilder : IPlayoutBuilder
         Optional(playout.Anchor).IfNone(() =>
         {
             ProgramScheduleItem schedule = enumerator.Current;
+            DateTimeOffset localStart = start.ToLocalTime();
+            DateTimeOffset localMidnight = localStart - localStart.TimeOfDay;
             switch (schedule.StartType)
             {
                 case StartType.Fixed:
                     return new PlayoutAnchor
                     {
                         ScheduleItemsEnumeratorState = enumerator.State,
-                        NextStart = (start - start.TimeOfDay).UtcDateTime +
+                        NextStart = localMidnight.UtcDateTime +
                                     schedule.StartTime.GetValueOrDefault()
                     };
                 case StartType.Dynamic:
@@ -1177,7 +1191,7 @@ public class PlayoutBuilder : IPlayoutBuilder
                     return new PlayoutAnchor
                     {
                         ScheduleItemsEnumeratorState = enumerator.State,
-                        NextStart = (start - start.TimeOfDay).UtcDateTime
+                        NextStart = localMidnight.UtcDateTime
                     };
             }
         });
