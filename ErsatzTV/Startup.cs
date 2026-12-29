@@ -35,6 +35,7 @@ using ErsatzTV.Core.Interfaces.Search;
 using ErsatzTV.Core.Interfaces.Streaming;
 using ErsatzTV.Core.Interfaces.Trakt;
 using ErsatzTV.Core.Interfaces.Troubleshooting;
+using ErsatzTV.Core.Iptv;
 using ErsatzTV.Core.Jellyfin;
 using ErsatzTV.Core.Metadata;
 using ErsatzTV.Core.Plex;
@@ -823,6 +824,7 @@ public class Startup
         services.AddSingleton<ILanguageCodeCache, LanguageCodeCache>();
         services.AddSingleton<IHealthCheckService, HealthCheckService>();
         services.AddSingleton<INextProbeService, NextProbeService>();
+        services.AddSingleton<ChannelGuideRefreshDeduper>();
         AddChannel<IBackgroundServiceRequest>(services);
         AddChannel<IPlexBackgroundServiceRequest>(services);
         AddChannel<IJellyfinBackgroundServiceRequest>(services);

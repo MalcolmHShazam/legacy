@@ -9,6 +9,7 @@ using ErsatzTV.Application.MediaCollections;
 using ErsatzTV.Application.Playouts;
 using ErsatzTV.Application.Subtitles;
 using ErsatzTV.Core;
+using ErsatzTV.Core.Iptv;
 using MediatR;
 
 namespace ErsatzTV.Services;
@@ -16,15 +17,18 @@ namespace ErsatzTV.Services;
 public class WorkerService : BackgroundService
 {
     private readonly ChannelReader<IBackgroundServiceRequest> _channel;
+    private readonly ChannelGuideRefreshDeduper _channelGuideRefreshDeduper;
     private readonly ILogger<WorkerService> _logger;
     private readonly IServiceScopeFactory _serviceScopeFactory;
 
     public WorkerService(
         ChannelReader<IBackgroundServiceRequest> channel,
+        ChannelGuideRefreshDeduper channelGuideRefreshDeduper,
         IServiceScopeFactory serviceScopeFactory,
         ILogger<WorkerService> logger)
     {
         _channel = channel;
+        _channelGuideRefreshDeduper = channelGuideRefreshDeduper;
         _serviceScopeFactory = serviceScopeFactory;
         _logger = logger;
     }
@@ -59,6 +63,7 @@ public class WorkerService : BackgroundService
                             await mediator.Send(refreshChannelList, stoppingToken);
                             break;
                         case RefreshChannelData refreshChannelData:
+                            _channelGuideRefreshDeduper.MarkStarted(refreshChannelData.ChannelNumber);
                             await mediator.Send(refreshChannelData, stoppingToken);
                             break;
                         case BuildPlayout buildPlayout:

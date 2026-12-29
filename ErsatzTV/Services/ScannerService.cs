@@ -1,5 +1,6 @@
 using System.Threading.Channels;
 using ErsatzTV.Application;
+using ErsatzTV.Application.Channels;
 using ErsatzTV.Application.Emby;
 using ErsatzTV.Application.Jellyfin;
 using ErsatzTV.Application.MediaSources;
@@ -7,6 +8,7 @@ using ErsatzTV.Application.Playouts;
 using ErsatzTV.Application.Plex;
 using ErsatzTV.Core;
 using ErsatzTV.Core.Errors;
+using ErsatzTV.Core.Iptv;
 using ErsatzTV.Core.Interfaces.Locking;
 using ErsatzTV.Infrastructure.Data;
 using MediatR;
@@ -435,6 +437,10 @@ public class ScannerService : BackgroundService
             List<string> channelNumbers =
                 await NextPlayoutDependents.ForLibrary(dbContext, libraryId, cancellationToken);
             await workerChannel.QueueSyncNextPlayouts(channelNumbers, cancellationToken);
+
+            ChannelGuideRefreshDeduper deduper =
+                scope.ServiceProvider.GetRequiredService<ChannelGuideRefreshDeduper>();
+            await ChannelGuideRefresh.QueueAsync(workerChannel, deduper, channelNumbers, cancellationToken);
         }
         catch (Exception ex) when (ex is not (TaskCanceledException or OperationCanceledException))
         {
