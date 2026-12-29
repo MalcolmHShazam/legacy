@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
+### Added
+- Classic schedules: fill unscheduled gaps longer than 5 minutes with real schedule content so the guide is never empty
+  - Enabled by default; opt out with `playout.fill_classic_gaps=false` or `ETV_FILL_CLASSIC_GAPS=false`
+
 ### Fixed
 - Classic schedules: keep alternate-schedule evenings when a build crosses 00:00 UTC
 
