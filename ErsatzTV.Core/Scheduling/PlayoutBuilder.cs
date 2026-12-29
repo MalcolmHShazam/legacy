@@ -26,6 +26,7 @@ public class PlayoutBuilder : IPlayoutBuilder
     private readonly ITelevisionRepository _televisionRepository;
     private Playlist _debugPlaylist;
     private ILogger<PlayoutBuilder> _logger;
+    private bool _fillClassicGaps = true;
 
     public PlayoutBuilder(
         IConfigElementRepository configElementRepository,
@@ -401,6 +402,10 @@ public class PlayoutBuilder : IPlayoutBuilder
         playoutStart = playoutStart.ToLocalTime();
         playoutFinish = playoutFinish.ToLocalTime();
 
+        _fillClassicGaps = await ClassicPlayoutGapFill.IsEnabledAsync(
+            _configElementRepository,
+            cancellationToken);
+
         DateTimeOffset trimBefore = playoutStart.AddHours(-4);
         DateTimeOffset trimAfter = playoutFinish;
 
@@ -531,7 +536,21 @@ public class PlayoutBuilder : IPlayoutBuilder
 
         if (activeSchedule.Items.Count == 0)
         {
-            // empty schedule results in empty day
+            // empty schedule results in empty day unless gap fill can use another schedule's content
+            if (_fillClassicGaps)
+            {
+                result = await FillEmptyScheduleDay(
+                    playout,
+                    referenceData,
+                    result,
+                    playoutStart,
+                    playoutFinish,
+                    collectionMediaItems,
+                    collectionItemsCache,
+                    random,
+                    cancellationToken);
+            }
+
             playout.Anchor = new PlayoutAnchor { NextStart = playoutFinish.UtcDateTime };
             return result;
         }
@@ -738,6 +757,33 @@ public class PlayoutBuilder : IPlayoutBuilder
             return result;
         }
 
+        if (_fillClassicGaps)
+        {
+            DateTimeOffset coverageStart = ClassicPlayoutGapFill.CoverageStart(result, playoutStart, currentTime);
+            if (currentTime - coverageStart > ClassicPlayoutGapFill.MinimumGap)
+            {
+                ProgramScheduleItem leadingItem = scheduleItemsEnumerator.Current;
+                (PlayoutBuilderState filledState, List<PlayoutItem> filledItems) = ClassicPlayoutGapFill.Fill(
+                    new PlayoutBuilderState(
+                        playout.Id,
+                        scheduleItemsEnumerator,
+                        Optional(startAnchor.MultipleRemaining),
+                        startAnchor.DurationFinishOffset,
+                        startAnchor.InFlood,
+                        startAnchor.InDurationFiller,
+                        startAnchor.NextGuideGroup,
+                        coverageStart),
+                    collectionEnumerators,
+                    activeSchedule,
+                    leadingItem,
+                    coverageStart,
+                    currentTime,
+                    _logger);
+                result.AddedItems.AddRange(filledItems);
+                startAnchor.NextGuideGroup = filledState.NextGuideGroup;
+            }
+        }
+
         // _logger.LogDebug(
         //     "Starting playout ({PlayoutId}) for channel {ChannelNumber} - {ChannelName} at {StartTime}",
         //     playout.Id,
@@ -808,42 +854,82 @@ public class PlayoutBuilder : IPlayoutBuilder
 
             ProgramScheduleItem nextScheduleItem = playoutBuilderState.ScheduleItemsEnumerator.Peek(1);
 
-            PlayoutSchedulerResult schedulerResult = scheduleItem switch
+            if (_fillClassicGaps)
             {
-                ProgramScheduleItemMultiple multiple => schedulerMultiple.Schedule(
+                DateTimeOffset itemStartTime = PlayoutModeSchedulerBase<ProgramScheduleItem>.GetStartTimeAfter(
                     playoutBuilderState,
-                    collectionEnumerators,
-                    multiple,
-                    nextScheduleItem,
-                    playoutFinish,
-                    random,
-                    cancellationToken),
-                ProgramScheduleItemDuration duration => schedulerDuration.Schedule(
-                    playoutBuilderState,
-                    collectionEnumerators,
-                    duration,
-                    nextScheduleItem,
-                    playoutFinish,
-                    random,
-                    cancellationToken),
-                ProgramScheduleItemFlood flood => schedulerFlood.Schedule(
-                    playoutBuilderState,
-                    collectionEnumerators,
-                    flood,
-                    nextScheduleItem,
-                    playoutFinish,
-                    random,
-                    cancellationToken),
-                ProgramScheduleItemOne one => schedulerOne.Schedule(
-                    playoutBuilderState,
-                    collectionEnumerators,
-                    one,
-                    nextScheduleItem,
-                    playoutFinish,
-                    random,
-                    cancellationToken),
-                _ => throw new NotSupportedException(nameof(scheduleItem))
-            };
+                    scheduleItem,
+                    Option<ILogger>.None);
+                DateTimeOffset gapFinish = itemStartTime < playoutFinish ? itemStartTime : playoutFinish;
+                if (gapFinish - playoutBuilderState.CurrentTime > ClassicPlayoutGapFill.MinimumGap)
+                {
+                    DateTimeOffset gapStart = playoutBuilderState.CurrentTime;
+                    (PlayoutBuilderState filledState, List<PlayoutItem> filledItems) = ClassicPlayoutGapFill.Fill(
+                        playoutBuilderState,
+                        collectionEnumerators,
+                        activeSchedule,
+                        scheduleItem,
+                        gapStart,
+                        gapFinish,
+                        _logger);
+                    result.AddedItems.AddRange(filledItems);
+                    playoutBuilderState = filledState with
+                    {
+                        CurrentTime = gapFinish,
+                        NextGuideGroup = filledState.NextGuideGroup
+                    };
+                }
+            }
+
+            DateTimeOffset timeBeforeSchedule = playoutBuilderState.CurrentTime;
+            bool filledToPassEnd = playoutBuilderState.CurrentTime >= playoutFinish;
+
+            PlayoutSchedulerResult schedulerResult;
+            if (filledToPassEnd)
+            {
+                // Gap fill already reached the end of this pass. Running the scheduler now
+                // would treat the current item as unscheduled and incorrectly advance it.
+                schedulerResult = new PlayoutSchedulerResult(playoutBuilderState, [], new PlayoutBuildWarnings());
+            }
+            else
+            {
+                schedulerResult = scheduleItem switch
+                {
+                    ProgramScheduleItemMultiple multiple => schedulerMultiple.Schedule(
+                        playoutBuilderState,
+                        collectionEnumerators,
+                        multiple,
+                        nextScheduleItem,
+                        playoutFinish,
+                        random,
+                        cancellationToken),
+                    ProgramScheduleItemDuration duration => schedulerDuration.Schedule(
+                        playoutBuilderState,
+                        collectionEnumerators,
+                        duration,
+                        nextScheduleItem,
+                        playoutFinish,
+                        random,
+                        cancellationToken),
+                    ProgramScheduleItemFlood flood => schedulerFlood.Schedule(
+                        playoutBuilderState,
+                        collectionEnumerators,
+                        flood,
+                        nextScheduleItem,
+                        playoutFinish,
+                        random,
+                        cancellationToken),
+                    ProgramScheduleItemOne one => schedulerOne.Schedule(
+                        playoutBuilderState,
+                        collectionEnumerators,
+                        one,
+                        nextScheduleItem,
+                        playoutFinish,
+                        random,
+                        cancellationToken),
+                    _ => throw new NotSupportedException(nameof(scheduleItem))
+                };
+            }
 
             (PlayoutBuilderState nextState, List<PlayoutItem> playoutItems, PlayoutBuildWarnings warnings) =
                 schedulerResult;
@@ -851,7 +937,8 @@ public class PlayoutBuilder : IPlayoutBuilder
             result.Warnings.Merge(warnings);
 
             // if we completed a multiple/duration block, move to the next fill group
-            if (scheduleItemsFillGroupEnumerators.TryGetValue(
+            if (!filledToPassEnd &&
+                scheduleItemsFillGroupEnumerators.TryGetValue(
                     scheduleItem.Id,
                     out IScheduleItemsEnumerator usedFillGroupEnumerator))
             {
@@ -882,6 +969,30 @@ public class PlayoutBuilder : IPlayoutBuilder
             // }
 
             result.AddedItems.AddRange(playoutItems);
+
+            if (_fillClassicGaps)
+            {
+                DateTimeOffset lastFinish = playoutItems.Count > 0
+                    ? playoutItems.Max(i => i.FinishOffset)
+                    : timeBeforeSchedule;
+                DateTimeOffset gapFinish = nextState.CurrentTime < playoutFinish
+                    ? nextState.CurrentTime
+                    : playoutFinish;
+                if (gapFinish - lastFinish > ClassicPlayoutGapFill.MinimumGap)
+                {
+                    ProgramScheduleItem remainderItem = nextState.ScheduleItemsEnumerator.Current;
+                    (PlayoutBuilderState filledState, List<PlayoutItem> filledItems) = ClassicPlayoutGapFill.Fill(
+                        nextState with { CurrentTime = lastFinish },
+                        collectionEnumerators,
+                        activeSchedule,
+                        remainderItem,
+                        lastFinish,
+                        gapFinish,
+                        _logger);
+                    result.AddedItems.AddRange(filledItems);
+                    nextState = nextState with { NextGuideGroup = filledState.NextGuideGroup };
+                }
+            }
 
             // has to happen here rather than at the end of a pass; pass boundaries only aspirationally
             // line up with midnights, and the final partial pass never ends on one
@@ -990,6 +1101,94 @@ public class PlayoutBuilder : IPlayoutBuilder
 
         // build fill group indices
         playout.FillGroupIndices = BuildFillGroupIndices(playout, scheduleItemsFillGroupEnumerators);
+
+        return result;
+    }
+
+    private async Task<PlayoutBuildResult> FillEmptyScheduleDay(
+        Playout playout,
+        PlayoutReferenceData referenceData,
+        PlayoutBuildResult result,
+        DateTimeOffset playoutStart,
+        DateTimeOffset playoutFinish,
+        Map<CollectionKey, List<MediaItem>> collectionMediaItems,
+        CollectionItemsCache collectionItemsCache,
+        Random random,
+        CancellationToken cancellationToken)
+    {
+        ProgramSchedule fallbackSchedule = referenceData.ProgramSchedule;
+        if (fallbackSchedule.Items.Count == 0 || collectionMediaItems.IsEmpty)
+        {
+            return result;
+        }
+
+        DateTimeOffset currentTime = playout.Anchor?.NextStartOffset.ToLocalTime() ?? playoutStart;
+        DateTimeOffset coverageStart = ClassicPlayoutGapFill.CoverageStart(result, playoutStart, currentTime);
+        if (coverageStart < playoutStart)
+        {
+            coverageStart = playoutStart;
+        }
+
+        if (playoutFinish - coverageStart <= ClassicPlayoutGapFill.MinimumGap)
+        {
+            return result;
+        }
+
+        var collectionEnumerators = new Dictionary<CollectionKey, IMediaCollectionEnumerator>();
+        foreach ((CollectionKey collectionKey, List<MediaItem> mediaItems) in collectionMediaItems)
+        {
+            Option<ProgramScheduleItem> maybeScheduleItem = fallbackSchedule.Items
+                .FirstOrDefault(item => CollectionKey.ForScheduleItem(item) == collectionKey);
+            ProgramScheduleItem scheduleItem = maybeScheduleItem.IfNone(fallbackSchedule.Items.OrderBy(i => i.Index).Head());
+
+            IMediaCollectionEnumerator enumerator = await GetMediaCollectionEnumerator(
+                playout,
+                fallbackSchedule,
+                collectionKey,
+                mediaItems,
+                maybeScheduleItem.IsSome ? scheduleItem.PlaybackOrder : PlaybackOrder.Shuffle,
+                scheduleItem.MarathonGroupBy,
+                scheduleItem.MarathonShuffleGroups,
+                scheduleItem.MarathonShuffleItems,
+                scheduleItem.MarathonBatchSize,
+                fallbackSchedule.RandomStartPoint,
+                random,
+                collectionItemsCache,
+                cancellationToken);
+
+            collectionEnumerators[collectionKey] = enumerator;
+        }
+
+        ProgramScheduleItem preferredItem = fallbackSchedule.Items
+            .OrderBy(i => i.Index)
+            .FirstOrDefault(i => i is ProgramScheduleItemFlood) ?? fallbackSchedule.Items.OrderBy(i => i.Index).Head();
+
+        (PlayoutBuilderState filledState, List<PlayoutItem> filledItems) = ClassicPlayoutGapFill.Fill(
+            new PlayoutBuilderState(
+                playout.Id,
+                new OrderedScheduleItemsEnumerator(
+                    fallbackSchedule.Items,
+                    playout.Anchor?.ScheduleItemsEnumeratorState ?? new CollectionEnumeratorState
+                        { Seed = random.Next(), Index = 0 }),
+                Option<int>.None,
+                Option<DateTimeOffset>.None,
+                false,
+                false,
+                playout.Anchor?.NextGuideGroup ?? 0,
+                coverageStart),
+            collectionEnumerators,
+            fallbackSchedule,
+            preferredItem,
+            coverageStart,
+            playoutFinish,
+            _logger);
+
+        result.AddedItems.AddRange(filledItems);
+        playout.ProgramScheduleAnchors = BuildProgramScheduleAnchors(playout, collectionEnumerators);
+        if (playout.Anchor is not null)
+        {
+            playout.Anchor.NextGuideGroup = filledState.NextGuideGroup;
+        }
 
         return result;
     }

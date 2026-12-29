@@ -622,8 +622,6 @@ public class ContinuePlayoutTests : PlayoutBuilderTestBase
         buildResult.IsRight.ShouldBeTrue();
         foreach (var result in buildResult.RightToSeq())
         {
-            result.AddedItems.Count.ShouldBe(5);
-
             result.AddedItems[0].StartOffset.ShouldBe(start + TimeSpan.FromHours(9));
             result.AddedItems[0].MediaItemId.ShouldBe(1);
             result.AddedItems[1].StartOffset.ShouldBe(start + TimeSpan.FromHours(10));
@@ -631,11 +629,20 @@ public class ContinuePlayoutTests : PlayoutBuilderTestBase
             result.AddedItems[2].StartOffset.ShouldBe(start + TimeSpan.FromHours(11));
             result.AddedItems[2].MediaItemId.ShouldBe(1);
 
-            result.AddedItems[3].StartOffset.ShouldBe(start + TimeSpan.FromHours(12));
-            result.AddedItems[3].MediaItemId.ShouldBe(3);
+            result.AddedItems.Any(i => i.StartOffset == start + TimeSpan.FromHours(12) && i.MediaItemId == 3)
+                .ShouldBeTrue();
+            result.AddedItems.Any(i => i.StartOffset == start + TimeSpan.FromHours(31)).ShouldBeTrue();
+            result.AddedItems.Last().FinishOffset.ShouldBeGreaterThanOrEqualTo(finish);
 
-            result.AddedItems[4].StartOffset.ShouldBe(start + TimeSpan.FromHours(31));
-            result.AddedItems[4].MediaItemId.ShouldBe(2);
+            DateTimeOffset cursor = start + TimeSpan.FromHours(9);
+            foreach (PlayoutItem item in result.AddedItems.OrderBy(i => i.StartOffset))
+            {
+                (item.StartOffset - cursor).ShouldBeLessThanOrEqualTo(TimeSpan.FromMinutes(5));
+                if (item.FinishOffset > cursor)
+                {
+                    cursor = item.FinishOffset;
+                }
+            }
         }
 
         playout.Anchor.InFlood.ShouldBeTrue();

@@ -1,0 +1,364 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using ErsatzTV.Core.Domain;
+using ErsatzTV.Core.Domain.Filler;
+using ErsatzTV.Core.Extensions;
+using ErsatzTV.Core.Interfaces.Repositories;
+using ErsatzTV.Core.Interfaces.Scheduling;
+using LanguageExt.UnsafeValueAccess;
+using Microsoft.Extensions.Logging;
+
+namespace ErsatzTV.Core.Scheduling;
+
+/// <summary>
+/// Safety net for classic playouts: when the builder leaves a hole longer than
+/// <see cref="MinimumGap"/>, fill it with real schedule content so the channel
+/// never streams an offline slate over an empty guide window.
+/// </summary>
+internal static class ClassicPlayoutGapFill
+{
+    public static readonly TimeSpan MinimumGap = TimeSpan.FromMinutes(5);
+
+    public const string EnvironmentVariable = "ETV_FILL_CLASSIC_GAPS";
+
+    private const int MaxItemsPerGap = 500;
+
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        Converters = { new JsonStringEnumConverter() },
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+        WriteIndented = false
+    };
+
+    public static async Task<bool> IsEnabledAsync(
+        IConfigElementRepository configElementRepository,
+        CancellationToken cancellationToken)
+    {
+        string env = Environment.GetEnvironmentVariable(EnvironmentVariable);
+        if (!string.IsNullOrWhiteSpace(env))
+        {
+            if (IsFalse(env))
+            {
+                return false;
+            }
+
+            if (IsTrue(env))
+            {
+                return true;
+            }
+        }
+
+        Option<bool> configured = await configElementRepository.GetValue<bool>(
+            ConfigElementKey.PlayoutFillClassicGaps,
+            cancellationToken);
+        return configured.IfNone(true);
+    }
+
+    public static DateTimeOffset CoverageStart(
+        PlayoutBuildResult result,
+        DateTimeOffset playoutStart,
+        DateTimeOffset currentTime)
+    {
+        if (result.AddedItems.Count > 0)
+        {
+            return result.AddedItems.Max(i => i.FinishOffset);
+        }
+
+        // Reset/refresh rebuild from a known start; continue must not rewrite time
+        // already covered by items that stay in the database.
+        return result.ClearItems ? playoutStart : currentTime;
+    }
+
+    public static Tuple<PlayoutBuilderState, List<PlayoutItem>> Fill(
+        PlayoutBuilderState state,
+        Dictionary<CollectionKey, IMediaCollectionEnumerator> collectionEnumerators,
+        ProgramSchedule activeSchedule,
+        ProgramScheduleItem preferredItem,
+        DateTimeOffset gapStart,
+        DateTimeOffset gapFinish,
+        ILogger logger)
+    {
+        var items = new List<PlayoutItem>();
+        if (gapFinish - gapStart <= MinimumGap)
+        {
+            return Tuple(state, items);
+        }
+
+        Option<FillSource> maybeSource = SelectSource(
+            collectionEnumerators,
+            activeSchedule,
+            preferredItem);
+        if (maybeSource.IsNone)
+        {
+            logger.LogWarning(
+                "Unable to fill classic playout gap from {GapStart} to {GapFinish}; no schedule content was available",
+                gapStart,
+                gapFinish);
+            return Tuple(state, items);
+        }
+
+        FillSource source = maybeSource.ValueUnsafe();
+        DateTimeOffset currentTime = gapStart;
+        PlayoutBuilderState nextState = state;
+        var scheduled = 0;
+
+        logger.LogInformation(
+            "Filling classic playout gap from {GapStart} to {GapFinish} with {ScheduleItem}",
+            gapStart,
+            gapFinish,
+            source.ScheduleItem.Index);
+
+        while (source.Enumerator.Current.IsSome && currentTime < gapFinish && scheduled < MaxItemsPerGap)
+        {
+            MediaItem mediaItem = source.Enumerator.Current.ValueUnsafe();
+            TimeSpan itemDuration = mediaItem.GetDurationForPlayout();
+            if (itemDuration <= TimeSpan.Zero)
+            {
+                source.Enumerator.MoveNext(currentTime);
+                scheduled++;
+                continue;
+            }
+
+            TimeSpan remaining = gapFinish - currentTime;
+            TimeSpan playDuration = itemDuration < remaining ? itemDuration : remaining;
+            TimeSpan inPoint = InPointForMediaItem(mediaItem);
+
+            var playoutItem = new PlayoutItem
+            {
+                PlayoutId = state.PlayoutId,
+                MediaItemId = IdForMediaItem(mediaItem),
+                Start = currentTime.UtcDateTime,
+                Finish = currentTime.Add(playDuration).UtcDateTime,
+                InPoint = inPoint,
+                OutPoint = inPoint + playDuration,
+                GuideGroup = nextState.NextGuideGroup,
+                FillerKind = source.ScheduleItem.GuideMode == GuideMode.Filler ||
+                             source.Enumerator.CurrentIncludeInProgramGuide == false
+                    ? FillerKind.GuideMode
+                    : FillerKind.None,
+                CustomTitle = source.ScheduleItem.CustomTitle,
+                PreferredAudioLanguageCode = source.ScheduleItem.PreferredAudioLanguageCode,
+                PreferredAudioTitle = source.ScheduleItem.PreferredAudioTitle,
+                PreferredSubtitleLanguageCode = source.ScheduleItem.PreferredSubtitleLanguageCode,
+                SubtitleMode = source.ScheduleItem.SubtitleMode,
+                ChapterTitle = ChapterTitleForMediaItem(mediaItem),
+                PlayoutItemWatermarks = [],
+                PlayoutItemGraphicsElements = [],
+                SchedulingContext = JsonSerializer.Serialize(
+                    new ClassicSchedulingContext(
+                        "GapFill",
+                        source.ScheduleItem.ProgramScheduleId,
+                        source.ScheduleItem.Id,
+                        null,
+                        source.Enumerator.SchedulingContextName,
+                        source.Enumerator.State.Seed,
+                        source.Enumerator.State.Index),
+                    JsonOptions)
+            };
+
+            foreach (ProgramScheduleItemWatermark watermark in source.ScheduleItem.ProgramScheduleItemWatermarks ?? [])
+            {
+                playoutItem.PlayoutItemWatermarks.Add(
+                    new PlayoutItemWatermark
+                    {
+                        PlayoutItem = playoutItem,
+                        WatermarkId = watermark.WatermarkId
+                    });
+            }
+
+            foreach (ProgramScheduleItemGraphicsElement graphicsElement in
+                     source.ScheduleItem.ProgramScheduleItemGraphicsElements ?? [])
+            {
+                playoutItem.PlayoutItemGraphicsElements.Add(
+                    new PlayoutItemGraphicsElement
+                    {
+                        PlayoutItem = playoutItem,
+                        GraphicsElementId = graphicsElement.GraphicsElementId
+                    });
+            }
+
+            items.Add(playoutItem);
+            currentTime = playoutItem.FinishOffset;
+            nextState = nextState with { NextGuideGroup = nextState.IncrementGuideGroup };
+            source.Enumerator.MoveNext(playoutItem.StartOffset);
+            scheduled++;
+        }
+
+        currentTime = FillRemainderWithFallback(
+            state,
+            collectionEnumerators,
+            source.ScheduleItem,
+            items,
+            currentTime,
+            gapFinish,
+            nextState);
+
+        return Tuple(nextState with { CurrentTime = state.CurrentTime }, items);
+    }
+
+    private static DateTimeOffset FillRemainderWithFallback(
+        PlayoutBuilderState state,
+        Dictionary<CollectionKey, IMediaCollectionEnumerator> collectionEnumerators,
+        ProgramScheduleItem scheduleItem,
+        List<PlayoutItem> items,
+        DateTimeOffset currentTime,
+        DateTimeOffset gapFinish,
+        PlayoutBuilderState nextState)
+    {
+        if (currentTime >= gapFinish || scheduleItem.FallbackFiller is null)
+        {
+            return currentTime;
+        }
+
+        CollectionKey fillerKey = CollectionKey.ForFillerPreset(scheduleItem.FallbackFiller);
+        if (!collectionEnumerators.TryGetValue(fillerKey, out IMediaCollectionEnumerator enumerator))
+        {
+            return currentTime;
+        }
+
+        while (enumerator.Current.IsSome && currentTime < gapFinish)
+        {
+            MediaItem mediaItem = enumerator.Current.ValueUnsafe();
+            TimeSpan itemDuration = mediaItem.GetDurationForPlayout();
+            if (itemDuration <= TimeSpan.Zero)
+            {
+                break;
+            }
+
+            TimeSpan remaining = gapFinish - currentTime;
+            TimeSpan playDuration = itemDuration < remaining ? itemDuration : remaining;
+            TimeSpan inPoint = InPointForMediaItem(mediaItem);
+
+            var playoutItem = new PlayoutItem
+            {
+                PlayoutId = state.PlayoutId,
+                MediaItemId = IdForMediaItem(mediaItem),
+                Start = currentTime.UtcDateTime,
+                Finish = currentTime.Add(playDuration).UtcDateTime,
+                InPoint = inPoint,
+                OutPoint = inPoint + playDuration,
+                GuideGroup = nextState.NextGuideGroup,
+                FillerKind = FillerKind.Fallback,
+                DisableWatermarks = !scheduleItem.FallbackFiller.AllowWatermarks,
+                ChapterTitle = ChapterTitleForMediaItem(mediaItem),
+                SchedulingContext = JsonSerializer.Serialize(
+                    new ClassicSchedulingContext(
+                        "GapFill",
+                        scheduleItem.ProgramScheduleId,
+                        scheduleItem.Id,
+                        scheduleItem.FallbackFillerId,
+                        enumerator.SchedulingContextName,
+                        enumerator.State.Seed,
+                        enumerator.State.Index),
+                    JsonOptions)
+            };
+
+            items.Add(playoutItem);
+            currentTime = playoutItem.FinishOffset;
+            enumerator.MoveNext(playoutItem.StartOffset);
+        }
+
+        return currentTime;
+    }
+
+    private static Option<FillSource> SelectSource(
+        Dictionary<CollectionKey, IMediaCollectionEnumerator> collectionEnumerators,
+        ProgramSchedule activeSchedule,
+        ProgramScheduleItem preferredItem)
+    {
+        foreach (FillSource preferred in SourceForItem(collectionEnumerators, preferredItem))
+        {
+            return preferred;
+        }
+
+        foreach (ProgramScheduleItem floodOrShuffle in activeSchedule.Items
+                     .OrderBy(i => i.Index)
+                     .Where(IsFloodOrShuffle))
+        {
+            foreach (FillSource source in SourceForItem(collectionEnumerators, floodOrShuffle))
+            {
+                return source;
+            }
+        }
+
+        foreach (ProgramScheduleItem scheduleItem in activeSchedule.Items.OrderBy(i => i.Index))
+        {
+            foreach (FillSource source in SourceForItem(collectionEnumerators, scheduleItem))
+            {
+                return source;
+            }
+        }
+
+        foreach ((CollectionKey _, IMediaCollectionEnumerator enumerator) in collectionEnumerators)
+        {
+            if (enumerator.Current.IsSome)
+            {
+                ProgramScheduleItem fallbackItem = preferredItem ?? activeSchedule.Items.OrderBy(i => i.Index).FirstOrDefault();
+                if (fallbackItem is not null)
+                {
+                    return new FillSource(fallbackItem, enumerator);
+                }
+            }
+        }
+
+        return None;
+    }
+
+    private static Option<FillSource> SourceForItem(
+        Dictionary<CollectionKey, IMediaCollectionEnumerator> collectionEnumerators,
+        ProgramScheduleItem scheduleItem)
+    {
+        if (scheduleItem is null)
+        {
+            return None;
+        }
+
+        CollectionKey key = CollectionKey.ForScheduleItem(scheduleItem);
+        if (collectionEnumerators.TryGetValue(key, out IMediaCollectionEnumerator enumerator) &&
+            enumerator.Current.IsSome)
+        {
+            return new FillSource(scheduleItem, enumerator);
+        }
+
+        return None;
+    }
+
+    private static bool IsFloodOrShuffle(ProgramScheduleItem item) =>
+        item is ProgramScheduleItemFlood ||
+        item.PlaybackOrder is PlaybackOrder.Shuffle or PlaybackOrder.ShuffleInOrder or PlaybackOrder.Random;
+
+    private static bool IsFalse(string value) =>
+        value.Equals("0", StringComparison.OrdinalIgnoreCase) ||
+        value.Equals("false", StringComparison.OrdinalIgnoreCase) ||
+        value.Equals("off", StringComparison.OrdinalIgnoreCase) ||
+        value.Equals("no", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsTrue(string value) =>
+        value.Equals("1", StringComparison.OrdinalIgnoreCase) ||
+        value.Equals("true", StringComparison.OrdinalIgnoreCase) ||
+        value.Equals("on", StringComparison.OrdinalIgnoreCase) ||
+        value.Equals("yes", StringComparison.OrdinalIgnoreCase);
+
+    private static TimeSpan InPointForMediaItem(MediaItem mediaItem) =>
+        mediaItem switch
+        {
+            ChapterMediaItem c => c.MediaVersion.InPoint,
+            _ => TimeSpan.Zero
+        };
+
+    private static int IdForMediaItem(MediaItem mediaItem) =>
+        mediaItem switch
+        {
+            ChapterMediaItem c => c.MediaItemId,
+            _ => mediaItem.Id
+        };
+
+    private static string ChapterTitleForMediaItem(MediaItem mediaItem) =>
+        mediaItem switch
+        {
+            ChapterMediaItem c => c.MediaVersion.Title,
+            _ => null
+        };
+
+    private sealed record FillSource(ProgramScheduleItem ScheduleItem, IMediaCollectionEnumerator Enumerator);
+}

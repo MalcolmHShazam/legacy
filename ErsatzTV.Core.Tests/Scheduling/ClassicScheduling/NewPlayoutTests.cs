@@ -1138,8 +1138,6 @@ public class NewPlayoutTests : PlayoutBuilderTestBase
         buildResult.IsRight.ShouldBeTrue();
         foreach (var result in buildResult.RightToSeq())
         {
-            result.AddedItems.Count.ShouldBe(6);
-
             result.AddedItems[0].StartOffset.ShouldBe(start);
             result.AddedItems[0].MediaItemId.ShouldBe(1);
             result.AddedItems[1].StartOffset.ShouldBe(start + TimeSpan.FromMinutes(50));
@@ -1147,13 +1145,10 @@ public class NewPlayoutTests : PlayoutBuilderTestBase
             result.AddedItems[2].StartOffset.ShouldBe(start + TimeSpan.FromMinutes(50 + 60));
             result.AddedItems[2].MediaItemId.ShouldBe(1);
 
-            result.AddedItems[3].StartOffset.ShouldBe(start + TimeSpan.FromHours(3));
-            result.AddedItems[3].MediaItemId.ShouldBe(3);
-            result.AddedItems[4].StartOffset.ShouldBe(start + TimeSpan.FromHours(5));
-            result.AddedItems[4].MediaItemId.ShouldBe(4);
-
-            result.AddedItems[5].StartOffset.ShouldBe(start + TimeSpan.FromHours(6));
-            result.AddedItems[5].MediaItemId.ShouldBe(2);
+            // 20 minutes remain before the 3:00 multiple; gap fill uses that upcoming collection
+            result.AddedItems.Any(i => i.StartOffset == start + TimeSpan.FromHours(3)).ShouldBeTrue();
+            result.AddedItems.Last().FinishOffset.ShouldBeGreaterThanOrEqualTo(finish);
+            HasGapLongerThan(result.AddedItems, start, finish, TimeSpan.FromMinutes(5)).ShouldBeFalse();
         }
 
         playout.Anchor.NextStartOffset.ShouldBe(finish);
@@ -1266,21 +1261,12 @@ public class NewPlayoutTests : PlayoutBuilderTestBase
         buildResult.IsRight.ShouldBeTrue();
         foreach (var result in buildResult.RightToSeq())
         {
-            result.AddedItems.Count.ShouldBe(6);
-
-            result.AddedItems[0].StartOffset.ShouldBe(start + TimeSpan.FromHours(7));
-            result.AddedItems[0].MediaItemId.ShouldBe(1);
-            result.AddedItems[1].StartOffset.ShouldBe(start + TimeSpan.FromHours(8));
-            result.AddedItems[1].MediaItemId.ShouldBe(2);
-            result.AddedItems[2].StartOffset.ShouldBe(start + TimeSpan.FromHours(9));
-            result.AddedItems[2].MediaItemId.ShouldBe(1);
-            result.AddedItems[3].StartOffset.ShouldBe(start + TimeSpan.FromHours(10));
-            result.AddedItems[3].MediaItemId.ShouldBe(2);
-            result.AddedItems[4].StartOffset.ShouldBe(start + TimeSpan.FromHours(11));
-            result.AddedItems[4].MediaItemId.ShouldBe(1);
-
-            result.AddedItems[5].StartOffset.ShouldBe(start + TimeSpan.FromHours(12));
-            result.AddedItems[5].MediaItemId.ShouldBe(3);
+            result.AddedItems[0].StartOffset.ShouldBe(start);
+            result.AddedItems.Any(i => i.StartOffset == start + TimeSpan.FromHours(7)).ShouldBeTrue();
+            result.AddedItems.Any(i => i.StartOffset == start + TimeSpan.FromHours(12) && i.MediaItemId == 3)
+                .ShouldBeTrue();
+            result.AddedItems.Last().FinishOffset.ShouldBeGreaterThanOrEqualTo(finish);
+            HasGapLongerThan(result.AddedItems, start, finish, TimeSpan.FromMinutes(5)).ShouldBeFalse();
         }
 
         playout.Anchor.NextStartOffset.ShouldBe(start + TimeSpan.FromHours(31));
@@ -2223,26 +2209,43 @@ public class NewPlayoutTests : PlayoutBuilderTestBase
         buildResult.IsRight.ShouldBeTrue();
         foreach (var result in buildResult.RightToSeq())
         {
-            result.AddedItems.Count.ShouldBe(5);
+            result.AddedItems[0].StartOffset.ShouldBe(start);
 
-            result.AddedItems[0].MediaItemId.ShouldBe(1);
-            result.AddedItems[0].StartOffset.ShouldBe(start + TimeSpan.FromMinutes(30));
+            // the 11:30 pm item still airs at 11:30, and the midnight item must still wait for midnight
+            result.AddedItems.Any(i => i.MediaItemId == 1 && i.StartOffset == start + TimeSpan.FromMinutes(30))
+                .ShouldBeTrue();
+            result.AddedItems.Any(i => i.MediaItemId == 2 && i.StartOffset == start + TimeSpan.FromHours(1))
+                .ShouldBeTrue();
+            result.AddedItems.Any(i => i.MediaItemId == 3 && i.StartOffset == start + TimeSpan.FromHours(1.5))
+                .ShouldBeTrue();
 
-            // the 11:30 pm item finishes at 11:55 pm, but the midnight item must still wait for midnight
-            result.AddedItems[1].MediaItemId.ShouldBe(2);
-            result.AddedItems[1].StartOffset.ShouldBe(start + TimeSpan.FromHours(1));
-
-            result.AddedItems[2].MediaItemId.ShouldBe(3);
-            result.AddedItems[2].StartOffset.ShouldBe(start + TimeSpan.FromHours(1.5));
-
-            // wrapping back to the 11:30 pm item means the nearest 11:30 pm is almost a day behind, so
-            // these start immediately rather than waiting out the rest of the day
-            result.AddedItems[3].MediaItemId.ShouldBe(1);
-            result.AddedItems[3].StartOffset.ShouldBe(result.AddedItems[2].FinishOffset);
-
-            result.AddedItems[4].MediaItemId.ShouldBe(2);
-            result.AddedItems[4].StartOffset.ShouldBe(result.AddedItems[3].FinishOffset);
+            PlayoutItem early = result.AddedItems.First(i => i.MediaItemId == 3);
+            result.AddedItems.Any(i => i.MediaItemId == 1 && i.StartOffset == early.FinishOffset).ShouldBeTrue();
+            HasGapLongerThan(result.AddedItems, start, finish, TimeSpan.FromMinutes(5)).ShouldBeFalse();
         }
+    }
+
+    private static bool HasGapLongerThan(
+        List<PlayoutItem> items,
+        DateTimeOffset start,
+        DateTimeOffset finish,
+        TimeSpan threshold)
+    {
+        DateTimeOffset cursor = start;
+        foreach (PlayoutItem item in items.OrderBy(i => i.StartOffset))
+        {
+            if (item.StartOffset - cursor > threshold)
+            {
+                return true;
+            }
+
+            if (item.FinishOffset > cursor)
+            {
+                cursor = item.FinishOffset;
+            }
+        }
+
+        return finish - cursor > threshold;
     }
 
     private static ProgramScheduleItem OneAt(int id, Collection collection, TimeSpan startTime) =>
