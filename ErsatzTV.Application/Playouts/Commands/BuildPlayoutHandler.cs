@@ -8,6 +8,7 @@ using ErsatzTV.Core.Domain.Scheduling;
 using ErsatzTV.Core.Interfaces.FFmpeg;
 using ErsatzTV.Core.Interfaces.Locking;
 using ErsatzTV.Core.Interfaces.Scheduling;
+using ErsatzTV.Core.Iptv;
 using ErsatzTV.Core.Scheduling;
 using ErsatzTV.Infrastructure.Data;
 using ErsatzTV.Infrastructure.Extensions;
@@ -29,6 +30,7 @@ public class BuildPlayoutHandler : IRequestHandler<BuildPlayout, Either<BaseErro
     private readonly IPlayoutGapInserter _playoutGapInserter;
     private readonly IPlayoutTimeShifter _playoutTimeShifter;
     private readonly ChannelWriter<IBackgroundServiceRequest> _workerChannel;
+    private readonly ChannelGuideRefreshDeduper _channelGuideRefreshDeduper;
     private readonly ILogger<BuildPlayoutHandler> _logger;
     private readonly ISequentialPlayoutBuilder _sequentialPlayoutBuilder;
     private readonly IScriptedPlayoutBuilder _scriptedPlayoutBuilder;
@@ -46,6 +48,7 @@ public class BuildPlayoutHandler : IRequestHandler<BuildPlayout, Either<BaseErro
         IPlayoutTimeShifter playoutTimeShifter,
         IPlayoutGapInserter playoutGapInserter,
         ChannelWriter<IBackgroundServiceRequest> workerChannel,
+        ChannelGuideRefreshDeduper channelGuideRefreshDeduper,
         ILogger<BuildPlayoutHandler> logger)
     {
         _dbContextFactory = dbContextFactory;
@@ -60,6 +63,7 @@ public class BuildPlayoutHandler : IRequestHandler<BuildPlayout, Either<BaseErro
         _playoutTimeShifter = playoutTimeShifter;
         _playoutGapInserter = playoutGapInserter;
         _workerChannel = workerChannel;
+        _channelGuideRefreshDeduper = channelGuideRefreshDeduper;
         _logger = logger;
     }
 
@@ -318,18 +322,12 @@ public class BuildPlayoutHandler : IRequestHandler<BuildPlayout, Either<BaseErro
                         .Map(c => c.Number)
                         .ToListAsync(cancellationToken);
 
-                    string fileName = Path.Combine(FileSystemLayout.ChannelGuideCacheFolder, $"{channelNumber}.xml");
-                    if (hasChanges || !File.Exists(fileName) ||
-                        playout.ScheduleKind is PlayoutScheduleKind.ExternalJson)
-                    {
-                        await _workerChannel.WriteAsync(new RefreshChannelData(channelNumber), cancellationToken);
-
-                        // refresh guide data for all mirror channels, too
-                        foreach (string mirror in maybeMirrors)
-                        {
-                            await _workerChannel.WriteAsync(new RefreshChannelData(mirror), cancellationToken);
-                        }
-                    }
+                    // rewrite cached XMLTV after every successful build, even when item rows did not change
+                    await ChannelGuideRefresh.QueueAsync(
+                        _workerChannel,
+                        _channelGuideRefreshDeduper,
+                        [channelNumber, ..maybeMirrors],
+                        cancellationToken);
 
                     await _workerChannel.WriteAsync(new SyncNextPlayout(channelNumber), cancellationToken);
                     foreach (string mirror in maybeMirrors)
