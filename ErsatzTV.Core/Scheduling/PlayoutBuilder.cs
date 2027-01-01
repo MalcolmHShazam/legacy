@@ -419,6 +419,18 @@ public class PlayoutBuilder : IPlayoutBuilder
         //     finish,
         //     playoutFinish);
 
+        if (_fillClassicGaps)
+        {
+            result = await FillInteriorGaps(
+                playout,
+                referenceData,
+                result,
+                playoutStart,
+                collectionMediaItems,
+                collectionItemsCache,
+                cancellationToken);
+        }
+
         if (playout.Anchor is not null && playout.Anchor.NextStartOffset > playoutFinish)
         {
             // nothing to do
@@ -565,8 +577,7 @@ public class PlayoutBuilder : IPlayoutBuilder
 
         var sortedScheduleItems = activeSchedule.Items.OrderBy(i => i.Index).ToList();
         CollectionEnumeratorState scheduleItemsEnumeratorState =
-            playout.Anchor?.ScheduleItemsEnumeratorState ?? new CollectionEnumeratorState
-                { Seed = random.Next(), Index = 0 };
+            ScheduleItemsStateForSchedule(playout, activeSchedule, random);
         IScheduleItemsEnumerator scheduleItemsEnumerator = activeSchedule.ShuffleScheduleItems
             ? new ShuffledScheduleItemsEnumerator(activeSchedule.Items, scheduleItemsEnumeratorState)
             : new OrderedScheduleItemsEnumerator(activeSchedule.Items, scheduleItemsEnumeratorState);
@@ -1031,7 +1042,8 @@ public class PlayoutBuilder : IPlayoutBuilder
                 .UtcDateTime,
             InFlood = playoutBuilderState.InFlood,
             InDurationFiller = playoutBuilderState.InDurationFiller,
-            NextGuideGroup = playoutBuilderState.NextGuideGroup
+            NextGuideGroup = playoutBuilderState.NextGuideGroup,
+            Context = ClassicScheduleContext(activeSchedule.Id)
         };
 
         foreach (int multipleRemaining in playoutBuilderState.MultipleRemaining)
@@ -1101,6 +1113,7 @@ public class PlayoutBuilder : IPlayoutBuilder
                 Seed = playoutBuilderState.ScheduleItemsEnumerator.State.Seed,
                 Index = 0
             };
+            playout.Anchor.Context = ClassicScheduleContext(activeScheduleAtAnchor.Id);
         }
 
         // build program schedule anchors
@@ -1110,6 +1123,150 @@ public class PlayoutBuilder : IPlayoutBuilder
         playout.FillGroupIndices = BuildFillGroupIndices(playout, scheduleItemsFillGroupEnumerators);
 
         return result;
+    }
+
+    private async Task<PlayoutBuildResult> FillInteriorGaps(
+        Playout playout,
+        PlayoutReferenceData referenceData,
+        PlayoutBuildResult result,
+        DateTimeOffset now,
+        Map<CollectionKey, List<MediaItem>> collectionMediaItems,
+        CollectionItemsCache collectionItemsCache,
+        CancellationToken cancellationToken)
+    {
+        if (result.ClearItems ||
+            playout.Anchor is null ||
+            collectionMediaItems.IsEmpty ||
+            referenceData.ExistingItems.Count == 0)
+        {
+            // Without the persisted item list, now-to-anchor looks empty even when
+            // the database already has a full schedule. Live Continue always loads items.
+            return result;
+        }
+
+        DateTimeOffset anchor = playout.Anchor.NextStartOffset.ToLocalTime();
+        List<(DateTimeOffset Start, DateTimeOffset Finish)> gaps = ClassicPlayoutGapFill.FindInteriorGaps(
+            referenceData.ExistingItems,
+            result.AddedItems,
+            result.ItemsToRemove,
+            now,
+            anchor);
+        if (gaps.Count == 0)
+        {
+            return result;
+        }
+
+        DateTime savedNextStart = playout.Anchor.NextStart;
+        CollectionEnumeratorState savedEnumeratorState = playout.Anchor.ScheduleItemsEnumeratorState?.Clone();
+        string savedContext = playout.Anchor.Context;
+        var random = new Random(playout.Seed);
+
+        foreach ((DateTimeOffset gapStart, DateTimeOffset gapFinish) in gaps)
+        {
+            ProgramSchedule schedule = ClassicPlayoutGapFill.ScheduleForGap(
+                referenceData.ProgramSchedule,
+                referenceData.ProgramScheduleAlternates,
+                gapStart);
+            if (schedule.Items.Count == 0)
+            {
+                continue;
+            }
+
+            Dictionary<CollectionKey, IMediaCollectionEnumerator> fillEnumerators =
+                await CreateFillEnumerators(
+                    playout,
+                    schedule,
+                    collectionMediaItems,
+                    collectionItemsCache,
+                    random,
+                    cancellationToken);
+
+            List<PlayoutItem> filledItems = ClassicPlayoutGapFill.FillWithSchedule(
+                playout.Id,
+                fillEnumerators,
+                schedule,
+                gapStart,
+                gapFinish,
+                playout.Anchor.NextGuideGroup,
+                _logger);
+            result.AddedItems.AddRange(filledItems);
+        }
+
+        // Interior fill must not move the continue anchor or its saved enumerator state.
+        playout.Anchor.NextStart = savedNextStart;
+        playout.Anchor.Context = savedContext;
+        if (savedEnumeratorState is not null)
+        {
+            playout.Anchor.ScheduleItemsEnumeratorState = savedEnumeratorState;
+        }
+
+        return result;
+    }
+
+    private async Task<Dictionary<CollectionKey, IMediaCollectionEnumerator>> CreateFillEnumerators(
+        Playout playout,
+        ProgramSchedule schedule,
+        Map<CollectionKey, List<MediaItem>> collectionMediaItems,
+        CollectionItemsCache collectionItemsCache,
+        Random random,
+        CancellationToken cancellationToken)
+    {
+        var enumerators = new Dictionary<CollectionKey, IMediaCollectionEnumerator>();
+        foreach ((CollectionKey collectionKey, List<MediaItem> mediaItems) in collectionMediaItems)
+        {
+            ProgramScheduleItem scheduleItem = schedule.Items
+                .OrderBy(i => i.Index)
+                .FirstOrDefault(item => CollectionKey.ForScheduleItem(item) == collectionKey);
+            enumerators[collectionKey] = await GetMediaCollectionEnumerator(
+                playout,
+                schedule,
+                collectionKey,
+                mediaItems,
+                scheduleItem?.PlaybackOrder ?? PlaybackOrder.Shuffle,
+                scheduleItem?.MarathonGroupBy ?? MarathonGroupBy.None,
+                scheduleItem?.MarathonShuffleGroups ?? false,
+                scheduleItem?.MarathonShuffleItems ?? false,
+                scheduleItem?.MarathonBatchSize,
+                schedule.RandomStartPoint,
+                random,
+                collectionItemsCache,
+                cancellationToken);
+        }
+
+        return enumerators;
+    }
+
+    private static CollectionEnumeratorState ScheduleItemsStateForSchedule(
+        Playout playout,
+        ProgramSchedule activeSchedule,
+        Random random)
+    {
+        CollectionEnumeratorState saved = playout.Anchor?.ScheduleItemsEnumeratorState?.Clone()
+                                          ?? new CollectionEnumeratorState { Seed = random.Next(), Index = 0 };
+
+        int? savedScheduleId = ClassicScheduleIdFromContext(playout.Anchor?.Context);
+        if (savedScheduleId.HasValue && savedScheduleId.Value != 0 && savedScheduleId.Value != activeSchedule.Id)
+        {
+            saved.Index = 0;
+        }
+
+        return saved;
+    }
+
+    private const string ClassicSchedulePrefix = "classic-schedule:";
+
+    private static string ClassicScheduleContext(int scheduleId) => ClassicSchedulePrefix + scheduleId;
+
+    private static int? ClassicScheduleIdFromContext(string context)
+    {
+        if (context is not null &&
+            context.StartsWith(ClassicSchedulePrefix, StringComparison.Ordinal) &&
+            int.TryParse(context[ClassicSchedulePrefix.Length..], out int scheduleId))
+        {
+            return scheduleId;
+        }
+
+        return null;
     }
 
     private async Task<PlayoutBuildResult> FillEmptyScheduleDay(
@@ -1179,8 +1336,7 @@ public class PlayoutBuilder : IPlayoutBuilder
                 playout.Id,
                 new OrderedScheduleItemsEnumerator(
                     fallbackSchedule.Items,
-                    playout.Anchor?.ScheduleItemsEnumeratorState ?? new CollectionEnumeratorState
-                        { Seed = random.Next(), Index = 0 }),
+                    ScheduleItemsStateForSchedule(playout, fallbackSchedule, random)),
                 Option<int>.None,
                 Option<DateTimeOffset>.None,
                 false,
@@ -1544,7 +1700,7 @@ public class PlayoutBuilder : IPlayoutBuilder
             state = anchor.EnumeratorState;
         }
 
-        state ??= new CollectionEnumeratorState { Seed = random.Next(), Index = 0 };
+        state = (state ?? new CollectionEnumeratorState { Seed = random.Next(), Index = 0 }).Clone();
 
         if (collectionKey.CollectionType is CollectionType.RerunFirstRun or CollectionType.RerunRerun)
         {

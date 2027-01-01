@@ -73,6 +73,228 @@ public class WeekendContinueGapTests : PlayoutBuilderTestBase
     }
 
     [Test]
+    public async Task Continue_Should_Fill_Live_Saturday_Evening_Hole_Before_Sunday_Items()
+    {
+        (PlayoutBuilder builder, Playout playout, PlayoutReferenceData referenceData) = WeekendWeekdayData();
+        DateTimeOffset resetStart = Local(2027, 1, 1, 12, 0, 0); // Friday
+        resetStart.DayOfWeek.ShouldBe(DayOfWeek.Friday);
+
+        var liveItems = new List<PlayoutItem>();
+        var history = new List<PlayoutItem>();
+        int nextId = 1;
+
+        Either<BaseError, PlayoutBuildResult> reset = await builder.Build(
+            resetStart,
+            playout,
+            WithExisting(referenceData, liveItems),
+            PlayoutBuildMode.Reset,
+            CancellationToken);
+        reset.IsRight.ShouldBeTrue();
+        Apply(reset.RightToSeq().Head(), liveItems, history, ref nextId);
+
+        DateTimeOffset saturdayEvening = Local(2027, 1, 2, 18, 0, 0);
+        DateTimeOffset sundayMidnight = Local(2027, 1, 3, 0, 0, 0);
+        DateTimeOffset sundayAnchor = Local(2027, 1, 3, 11, 45, 0);
+        saturdayEvening.DayOfWeek.ShouldBe(DayOfWeek.Saturday);
+
+        liveItems.RemoveAll(i => i.StartOffset >= saturdayEvening && i.StartOffset < sundayMidnight);
+        liveItems.RemoveAll(i => i.StartOffset >= sundayAnchor);
+        history.RemoveAll(i => i.StartOffset >= saturdayEvening && i.StartOffset < sundayMidnight);
+        history.RemoveAll(i => i.StartOffset >= sundayAnchor);
+
+        liveItems.Any(i => i.FinishOffset > saturdayEvening && i.StartOffset < sundayMidnight)
+            .ShouldBeFalse("the live layout starts with an empty Saturday evening");
+        liveItems.Any(i => i.StartOffset >= sundayMidnight && i.StartOffset < sundayAnchor)
+            .ShouldBeTrue("Sunday items after the hole must stay in place");
+
+        Dictionary<int, (DateTime Start, DateTime Finish, int MediaItemId)> existingSnapshot =
+            liveItems.ToDictionary(i => i.Id, i => (i.Start, i.Finish, i.MediaItemId));
+
+        playout.Anchor.NextStart = sundayAnchor.UtcDateTime;
+        int savedIndex = playout.Anchor.ScheduleItemsEnumeratorState.Index;
+        int savedSeed = playout.Anchor.ScheduleItemsEnumeratorState.Seed;
+        DateTime savedNextStart = playout.Anchor.NextStart;
+
+        // Scan starts at now, so Continue while the Saturday hole is still ahead.
+        DateTimeOffset continueAt = Local(2027, 1, 2, 12, 0, 0);
+        Either<BaseError, PlayoutBuildResult> continued = await builder.Build(
+            playout,
+            WithExisting(referenceData, liveItems),
+            PlayoutBuildResult.Empty,
+            PlayoutBuildMode.Continue,
+            continueAt,
+            sundayAnchor,
+            CancellationToken);
+        continued.IsRight.ShouldBeTrue();
+
+        PlayoutBuildResult result = continued.RightToSeq().Head();
+        result.AddedItems.ShouldNotBeEmpty("the Saturday evening hole should be filled");
+        result.AddedItems.Min(i => i.StartOffset).ShouldBe(saturdayEvening);
+        result.AddedItems
+            .Where(i => i.StartOffset < sundayMidnight)
+            .ShouldAllBe(i => i.MediaItemId >= WeekendEveningMediaBase &&
+                              i.MediaItemId < WeekendEveningMediaBase + 48 ||
+                              i.MediaItemId >= 1001 && i.MediaItemId < 1001 + 48 ||
+                              i.MediaItemId >= 1101 && i.MediaItemId < 1101 + 48);
+        result.AddedItems.Any(i =>
+                i.StartOffset == saturdayEvening &&
+                i.MediaItemId >= WeekendEveningMediaBase &&
+                i.MediaItemId < WeekendEveningMediaBase + 48)
+            .ShouldBeTrue("the hole should start with the 18:00 weekend movie item");
+
+        foreach (PlayoutItem filled in result.AddedItems)
+        {
+            filled.FinishOffset.ShouldBeLessThanOrEqualTo(sundayMidnight);
+            liveItems.ShouldAllBe(existing =>
+                filled.FinishOffset <= existing.StartOffset || filled.StartOffset >= existing.FinishOffset);
+        }
+
+        foreach ((int id, (DateTime start, DateTime finish, int mediaItemId)) in existingSnapshot)
+        {
+            result.ItemsToRemove.ShouldNotContain(id);
+            PlayoutItem existing = liveItems.Single(i => i.Id == id);
+            existing.Start.ShouldBe(start);
+            existing.Finish.ShouldBe(finish);
+            existing.MediaItemId.ShouldBe(mediaItemId);
+        }
+
+        playout.Anchor.NextStart.ShouldBe(savedNextStart);
+        playout.Anchor.ScheduleItemsEnumeratorState.Index.ShouldBe(savedIndex);
+        playout.Anchor.ScheduleItemsEnumeratorState.Seed.ShouldBe(savedSeed);
+
+        var merged = liveItems.Concat(result.AddedItems).OrderBy(i => i.StartOffset).ToList();
+        HasGapLongerThan(merged, saturdayEvening, sundayMidnight, TimeSpan.FromMinutes(5)).ShouldBeFalse(
+            GapReport(merged, saturdayEvening, sundayMidnight));
+        HasOverlap(merged).ShouldBeFalse();
+    }
+
+    [Test]
+    public async Task Continue_Should_Not_Alter_An_Item_Covering_Now()
+    {
+        (PlayoutBuilder builder, Playout playout, PlayoutReferenceData referenceData) = FloodOnlyData();
+        DateTimeOffset start = Local(2027, 1, 2, 12, 0, 0);
+        DateTimeOffset finish = start.AddHours(8);
+
+        Either<BaseError, PlayoutBuildResult> reset = await builder.Build(
+            playout,
+            referenceData,
+            PlayoutBuildResult.Empty,
+            PlayoutBuildMode.Reset,
+            start,
+            finish,
+            CancellationToken);
+        reset.IsRight.ShouldBeTrue();
+
+        List<PlayoutItem> items = reset.RightToSeq().Head().AddedItems.OrderBy(i => i.StartOffset).ToList();
+        int nextId = 1;
+        foreach (PlayoutItem item in items)
+        {
+            item.Id = nextId++;
+        }
+
+        DateTimeOffset now = start.AddHours(2).AddMinutes(15);
+        PlayoutItem coveringNow = items.Single(i => i.StartOffset <= now && i.FinishOffset > now);
+        var snapshot = (coveringNow.Start, coveringNow.Finish, coveringNow.MediaItemId, coveringNow.InPoint, coveringNow.OutPoint);
+
+        DateTimeOffset holeStart = start.AddHours(4);
+        DateTimeOffset holeFinish = start.AddHours(6);
+        List<PlayoutItem> kept = items
+            .Where(i => i.FinishOffset <= holeStart || i.StartOffset >= holeFinish)
+            .ToList();
+
+        playout.Anchor.NextStart = finish.UtcDateTime;
+
+        Either<BaseError, PlayoutBuildResult> continued = await builder.Build(
+            playout,
+            WithExisting(referenceData, kept),
+            PlayoutBuildResult.Empty,
+            PlayoutBuildMode.Continue,
+            now,
+            finish,
+            CancellationToken);
+        continued.IsRight.ShouldBeTrue();
+
+        PlayoutBuildResult result = continued.RightToSeq().Head();
+        result.ItemsToRemove.ShouldNotContain(coveringNow.Id);
+        coveringNow.Start.ShouldBe(snapshot.Start);
+        coveringNow.Finish.ShouldBe(snapshot.Finish);
+        coveringNow.MediaItemId.ShouldBe(snapshot.MediaItemId);
+        coveringNow.InPoint.ShouldBe(snapshot.InPoint);
+        coveringNow.OutPoint.ShouldBe(snapshot.OutPoint);
+        result.AddedItems.ShouldAllBe(i =>
+            i.FinishOffset <= coveringNow.StartOffset || i.StartOffset >= coveringNow.FinishOffset);
+    }
+
+    [Test]
+    public async Task Continue_Should_Fill_Multiple_Interior_Holes()
+    {
+        (PlayoutBuilder builder, Playout playout, PlayoutReferenceData referenceData) = FloodOnlyData();
+        DateTimeOffset start = Local(2027, 1, 2, 12, 0, 0);
+        DateTimeOffset finish = start.AddHours(10);
+
+        Either<BaseError, PlayoutBuildResult> reset = await builder.Build(
+            playout,
+            referenceData,
+            PlayoutBuildResult.Empty,
+            PlayoutBuildMode.Reset,
+            start,
+            finish,
+            CancellationToken);
+        reset.IsRight.ShouldBeTrue();
+
+        List<PlayoutItem> items = reset.RightToSeq().Head().AddedItems.OrderBy(i => i.StartOffset).ToList();
+        int nextId = 1;
+        foreach (PlayoutItem item in items)
+        {
+            item.Id = nextId++;
+        }
+
+        DateTimeOffset holeOneStart = start.AddHours(2);
+        DateTimeOffset holeOneFinish = start.AddHours(3);
+        DateTimeOffset holeTwoStart = start.AddHours(5);
+        DateTimeOffset holeTwoFinish = start.AddHours(7);
+        List<PlayoutItem> kept = items
+            .Where(i =>
+                i.FinishOffset <= holeOneStart ||
+                i.StartOffset >= holeOneFinish && i.FinishOffset <= holeTwoStart ||
+                i.StartOffset >= holeTwoFinish)
+            .ToList();
+        Dictionary<int, (DateTime Start, DateTime Finish, int MediaItemId)> snapshot =
+            kept.ToDictionary(i => i.Id, i => (i.Start, i.Finish, i.MediaItemId));
+
+        playout.Anchor.NextStart = finish.UtcDateTime;
+        DateTime savedNextStart = playout.Anchor.NextStart;
+
+        Either<BaseError, PlayoutBuildResult> continued = await builder.Build(
+            playout,
+            WithExisting(referenceData, kept),
+            PlayoutBuildResult.Empty,
+            PlayoutBuildMode.Continue,
+            start.AddHours(1),
+            finish,
+            CancellationToken);
+        continued.IsRight.ShouldBeTrue();
+
+        PlayoutBuildResult result = continued.RightToSeq().Head();
+        foreach ((int id, (DateTime itemStart, DateTime itemFinish, int mediaItemId)) in snapshot)
+        {
+            result.ItemsToRemove.ShouldNotContain(id);
+            PlayoutItem existing = kept.Single(i => i.Id == id);
+            existing.Start.ShouldBe(itemStart);
+            existing.Finish.ShouldBe(itemFinish);
+            existing.MediaItemId.ShouldBe(mediaItemId);
+        }
+
+        var merged = kept.Concat(result.AddedItems).OrderBy(i => i.StartOffset).ToList();
+        HasGapLongerThan(merged, start, finish, TimeSpan.FromMinutes(5)).ShouldBeFalse(
+            GapReport(merged, start, finish));
+        merged.Any(i => i.StartOffset < holeOneFinish && i.FinishOffset > holeOneStart).ShouldBeTrue();
+        merged.Any(i => i.StartOffset < holeTwoFinish && i.FinishOffset > holeTwoStart).ShouldBeTrue();
+        HasOverlap(merged).ShouldBeFalse();
+        playout.Anchor.NextStart.ShouldBe(savedNextStart);
+    }
+
+    [Test]
     public async Task Continue_Should_Fill_A_Hole_Before_The_Anchor()
     {
         (PlayoutBuilder builder, Playout playout, PlayoutReferenceData referenceData) = FloodOnlyData();
@@ -116,7 +338,7 @@ public class WeekendContinueGapTests : PlayoutBuilderTestBase
             WithExisting(referenceData, kept),
             PlayoutBuildResult.Empty,
             PlayoutBuildMode.Continue,
-            start.AddHours(3),
+            holeStart,
             finish,
             CancellationToken);
         continued.IsRight.ShouldBeTrue();
@@ -434,6 +656,20 @@ public class WeekendContinueGapTests : PlayoutBuilderTestBase
             StartTime = start,
             PlaybackOrder = PlaybackOrder.Chronological
         };
+
+    private static bool HasOverlap(List<PlayoutItem> items)
+    {
+        List<PlayoutItem> ordered = items.OrderBy(i => i.StartOffset).ToList();
+        for (var i = 1; i < ordered.Count; i++)
+        {
+            if (ordered[i].StartOffset < ordered[i - 1].FinishOffset)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     private static bool HasGapLongerThan(
         List<PlayoutItem> items,

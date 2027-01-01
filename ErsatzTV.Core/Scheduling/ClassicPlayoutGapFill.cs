@@ -96,9 +96,206 @@ internal static class ClassicPlayoutGapFill
             }
         }
 
-        return result.AddedItems.Count > 0
-            ? result.AddedItems.Max(i => i.FinishOffset)
-            : currentTime;
+        return currentTime;
+    }
+
+    public static List<(DateTimeOffset Start, DateTimeOffset Finish)> FindInteriorGaps(
+        IEnumerable<PlayoutItem> existingItems,
+        IEnumerable<PlayoutItem> addedItems,
+        IReadOnlySet<int> itemsToRemove,
+        DateTimeOffset now,
+        DateTimeOffset anchor)
+    {
+        List<PlayoutItem> kept = existingItems
+            .Where(i => !itemsToRemove.Contains(i.Id))
+            .Concat(addedItems)
+            .Where(i => i.FinishOffset > now && i.StartOffset < anchor)
+            .OrderBy(i => i.StartOffset)
+            .ThenBy(i => i.FinishOffset)
+            .ToList();
+
+        var gaps = new List<(DateTimeOffset Start, DateTimeOffset Finish)>();
+        DateTimeOffset cursor = now;
+
+        foreach (PlayoutItem item in kept)
+        {
+            // Never rewrite an item that has already started, including one covering now.
+            if (item.StartOffset <= now)
+            {
+                if (item.FinishOffset > cursor)
+                {
+                    cursor = item.FinishOffset;
+                }
+
+                continue;
+            }
+
+            DateTimeOffset gapFinish = item.StartOffset < anchor ? item.StartOffset : anchor;
+            if (gapFinish - cursor > MinimumGap)
+            {
+                gaps.Add((cursor, gapFinish));
+            }
+
+            if (item.FinishOffset > cursor)
+            {
+                cursor = item.FinishOffset;
+            }
+        }
+
+        if (anchor - cursor > MinimumGap)
+        {
+            gaps.Add((cursor, anchor));
+        }
+
+        return gaps;
+    }
+
+    public static ProgramSchedule ScheduleForGap(
+        ProgramSchedule primary,
+        IEnumerable<ProgramScheduleAlternate> alternates,
+        DateTimeOffset gapStart) =>
+        AlternateScheduleSelector
+            .GetScheduleForDate(alternates, gapStart.ToLocalTime())
+            .Match(s => s.ProgramSchedule, primary);
+
+    public static ProgramScheduleItem ItemMatchingGapStart(
+        ProgramSchedule schedule,
+        DateTimeOffset gapStart)
+    {
+        List<ProgramScheduleItem> ordered = schedule.Items.OrderBy(i => i.Index).ToList();
+        TimeSpan timeOfDay = gapStart.ToLocalTime().TimeOfDay;
+        return ordered
+                   .Where(i => i.StartTime.HasValue && i.StartTime.Value <= timeOfDay)
+                   .OrderByDescending(i => i.StartTime)
+                   .FirstOrDefault()
+               ?? ordered.FirstOrDefault();
+    }
+
+    public static List<PlayoutItem> FillWithSchedule(
+        int playoutId,
+        Dictionary<CollectionKey, IMediaCollectionEnumerator> collectionEnumerators,
+        ProgramSchedule schedule,
+        DateTimeOffset gapStart,
+        DateTimeOffset gapFinish,
+        int nextGuideGroup,
+        ILogger logger)
+    {
+        var items = new List<PlayoutItem>();
+        if (gapFinish - gapStart <= MinimumGap || schedule?.Items is null || schedule.Items.Count == 0)
+        {
+            return items;
+        }
+
+        List<ProgramScheduleItem> ordered = schedule.Items.OrderBy(i => i.Index).ToList();
+        ProgramScheduleItem startItem = ItemMatchingGapStart(schedule, gapStart);
+        int startIndex = Math.Max(0, ordered.FindIndex(i => i.Id == startItem.Id));
+        DateTimeOffset currentTime = gapStart;
+        int guideGroup = nextGuideGroup;
+
+        for (int i = startIndex; i < ordered.Count && currentTime < gapFinish; i++)
+        {
+            ProgramScheduleItem scheduleItem = ordered[i];
+            DateTimeOffset blockFinish = NextBlockFinish(ordered, i, currentTime, gapFinish);
+            if (blockFinish - currentTime <= TimeSpan.Zero)
+            {
+                continue;
+            }
+
+            CollectionKey key = CollectionKey.ForScheduleItem(scheduleItem);
+            if (!collectionEnumerators.TryGetValue(key, out IMediaCollectionEnumerator enumerator) ||
+                enumerator.Current.IsNone)
+            {
+                continue;
+            }
+
+            logger.LogInformation(
+                "Filling classic playout gap from {GapStart} to {GapFinish} with {ScheduleItem}",
+                currentTime,
+                blockFinish,
+                scheduleItem.Index);
+
+            int scheduled = 0;
+            while (enumerator.Current.IsSome && currentTime < blockFinish && scheduled < MaxItemsPerGap)
+            {
+                MediaItem mediaItem = enumerator.Current.ValueUnsafe();
+                TimeSpan itemDuration = mediaItem.GetDurationForPlayout();
+                if (itemDuration <= TimeSpan.Zero)
+                {
+                    enumerator.MoveNext(currentTime);
+                    scheduled++;
+                    continue;
+                }
+
+                TimeSpan remaining = blockFinish - currentTime;
+                TimeSpan playDuration = itemDuration < remaining ? itemDuration : remaining;
+                TimeSpan inPoint = InPointForMediaItem(mediaItem);
+
+                items.Add(
+                    new PlayoutItem
+                    {
+                        PlayoutId = playoutId,
+                        MediaItemId = IdForMediaItem(mediaItem),
+                        Start = currentTime.UtcDateTime,
+                        Finish = currentTime.Add(playDuration).UtcDateTime,
+                        InPoint = inPoint,
+                        OutPoint = inPoint + playDuration,
+                        GuideGroup = guideGroup++,
+                        FillerKind = scheduleItem.GuideMode == GuideMode.Filler ||
+                                     enumerator.CurrentIncludeInProgramGuide == false
+                            ? FillerKind.GuideMode
+                            : FillerKind.None,
+                        CustomTitle = scheduleItem.CustomTitle,
+                        PreferredAudioLanguageCode = scheduleItem.PreferredAudioLanguageCode,
+                        PreferredAudioTitle = scheduleItem.PreferredAudioTitle,
+                        PreferredSubtitleLanguageCode = scheduleItem.PreferredSubtitleLanguageCode,
+                        SubtitleMode = scheduleItem.SubtitleMode,
+                        ChapterTitle = ChapterTitleForMediaItem(mediaItem),
+                        PlayoutItemWatermarks = [],
+                        PlayoutItemGraphicsElements = [],
+                        SchedulingContext = JsonSerializer.Serialize(
+                            new ClassicSchedulingContext(
+                                "GapFill",
+                                scheduleItem.ProgramScheduleId,
+                                scheduleItem.Id,
+                                null,
+                                enumerator.SchedulingContextName,
+                                enumerator.State.Seed,
+                                enumerator.State.Index),
+                            JsonOptions)
+                    });
+
+                currentTime = currentTime.Add(playDuration);
+                enumerator.MoveNext(currentTime);
+                scheduled++;
+            }
+        }
+
+        return items;
+    }
+
+    private static DateTimeOffset NextBlockFinish(
+        List<ProgramScheduleItem> ordered,
+        int index,
+        DateTimeOffset currentTime,
+        DateTimeOffset gapFinish)
+    {
+        DateTime localDate = currentTime.ToLocalTime().Date;
+        for (int i = index + 1; i < ordered.Count; i++)
+        {
+            if (!ordered[i].StartTime.HasValue)
+            {
+                continue;
+            }
+
+            DateTime nextLocal = localDate.Add(ordered[i].StartTime.Value);
+            var nextStart = new DateTimeOffset(nextLocal, TimeZoneInfo.Local.GetUtcOffset(nextLocal));
+            if (nextStart > currentTime)
+            {
+                return nextStart < gapFinish ? nextStart : gapFinish;
+            }
+        }
+
+        return gapFinish;
     }
 
     public static Tuple<PlayoutBuilderState, List<PlayoutItem>> Fill(
