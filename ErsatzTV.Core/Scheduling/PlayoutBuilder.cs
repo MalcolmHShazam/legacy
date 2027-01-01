@@ -751,16 +751,17 @@ public class PlayoutBuilder : IPlayoutBuilder
         // start at the previously-decided time
         DateTimeOffset currentTime = startAnchor.NextStartOffset.ToLocalTime();
 
-        if (currentTime >= playoutFinish)
-        {
-            // nothing to do, no need to add more anchors
-            return result;
-        }
-
         if (_fillClassicGaps)
         {
-            DateTimeOffset coverageStart = ClassicPlayoutGapFill.CoverageStart(result, playoutStart, currentTime);
-            if (currentTime - coverageStart > ClassicPlayoutGapFill.MinimumGap)
+            DateTimeOffset coverageStart = ClassicPlayoutGapFill.CoverageStart(
+                result,
+                playoutStart,
+                currentTime,
+                referenceData.ExistingItems);
+            // A pass that has already ended must not fill a later day's hole with
+            // this day's schedule; stop at the pass boundary in that case.
+            DateTimeOffset fillUntil = currentTime < playoutFinish ? currentTime : playoutFinish;
+            if (fillUntil - coverageStart > ClassicPlayoutGapFill.MinimumGap)
             {
                 ProgramScheduleItem leadingItem = scheduleItemsEnumerator.Current;
                 (PlayoutBuilderState filledState, List<PlayoutItem> filledItems) = ClassicPlayoutGapFill.Fill(
@@ -777,11 +778,17 @@ public class PlayoutBuilder : IPlayoutBuilder
                     activeSchedule,
                     leadingItem,
                     coverageStart,
-                    currentTime,
+                    fillUntil,
                     _logger);
                 result.AddedItems.AddRange(filledItems);
                 startAnchor.NextGuideGroup = filledState.NextGuideGroup;
             }
+        }
+
+        if (currentTime >= playoutFinish)
+        {
+            // nothing to do, no need to add more anchors
+            return result;
         }
 
         // _logger.LogDebug(
@@ -975,9 +982,9 @@ public class PlayoutBuilder : IPlayoutBuilder
                 DateTimeOffset lastFinish = playoutItems.Count > 0
                     ? playoutItems.Max(i => i.FinishOffset)
                     : timeBeforeSchedule;
-                DateTimeOffset gapFinish = nextState.CurrentTime < playoutFinish
-                    ? nextState.CurrentTime
-                    : playoutFinish;
+                // A flexible jump can land past this pass's horizon; fill to the
+                // jumped time so the hole is not left for a later continue.
+                DateTimeOffset gapFinish = nextState.CurrentTime;
                 if (gapFinish - lastFinish > ClassicPlayoutGapFill.MinimumGap)
                 {
                     ProgramScheduleItem remainderItem = nextState.ScheduleItemsEnumerator.Current;
@@ -1123,7 +1130,11 @@ public class PlayoutBuilder : IPlayoutBuilder
         }
 
         DateTimeOffset currentTime = playout.Anchor?.NextStartOffset.ToLocalTime() ?? playoutStart;
-        DateTimeOffset coverageStart = ClassicPlayoutGapFill.CoverageStart(result, playoutStart, currentTime);
+        DateTimeOffset coverageStart = ClassicPlayoutGapFill.CoverageStart(
+            result,
+            playoutStart,
+            currentTime,
+            referenceData.ExistingItems);
         if (coverageStart < playoutStart)
         {
             coverageStart = playoutStart;

@@ -13,15 +13,19 @@ public class OrderedScheduleItemsEnumerator : IScheduleItemsEnumerator
     {
         _sortedScheduleItems = scheduleItems.OrderBy(i => i.Index).ToList();
 
-        State = new CollectionEnumeratorState { Seed = state.Seed, Started = state.Started };
-
-        if (state.Index >= _sortedScheduleItems.Count)
+        // Clamp a local copy only. The incoming state is shared across alternate
+        // schedules; a shorter schedule must not rewrite an index saved for another.
+        int index = state.Index;
+        int seed = state.Seed;
+        if (index >= _sortedScheduleItems.Count)
         {
-            state.Index = 0;
-            state.Seed = 0;
+            index = 0;
+            seed = 0;
         }
 
-        while (State.Index < state.Index)
+        State = new CollectionEnumeratorState { Seed = seed, Started = state.Started };
+
+        while (State.Index < index)
         {
             MoveNext();
         }

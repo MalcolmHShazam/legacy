@@ -17,17 +17,21 @@ public class ShuffledScheduleItemsEnumerator : IScheduleItemsEnumerator
         _scheduleItemsCount = scheduleItems.Count;
         _scheduleItems = scheduleItems;
 
-        if (state.Index >= _scheduleItems.Count)
+        // Clamp a local copy only. The incoming state is shared across alternate
+        // schedules; a shorter schedule must not rewrite an index saved for another.
+        int index = state.Index;
+        int seed = state.Seed;
+        if (index >= _scheduleItems.Count)
         {
-            state.Index = 0;
-            state.Seed = new Random(state.Seed).Next();
+            index = 0;
+            seed = new Random(state.Seed).Next();
         }
 
-        _random = new CloneableRandom(state.Seed);
+        _random = new CloneableRandom(seed);
         _shuffled = Shuffle(_scheduleItems, _random);
 
-        State = new CollectionEnumeratorState { Seed = state.Seed, Started = state.Started };
-        while (State.Index < state.Index)
+        State = new CollectionEnumeratorState { Seed = seed, Started = state.Started };
+        while (State.Index < index)
         {
             MoveNext();
         }

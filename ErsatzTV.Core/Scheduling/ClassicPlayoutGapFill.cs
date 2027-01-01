@@ -57,16 +57,48 @@ internal static class ClassicPlayoutGapFill
     public static DateTimeOffset CoverageStart(
         PlayoutBuildResult result,
         DateTimeOffset playoutStart,
-        DateTimeOffset currentTime)
+        DateTimeOffset currentTime,
+        IEnumerable<PlayoutItem> existingItems)
     {
-        if (result.AddedItems.Count > 0)
+        if (result.ClearItems)
         {
-            return result.AddedItems.Max(i => i.FinishOffset);
+            return result.AddedItems.Count > 0
+                ? result.AddedItems.Max(i => i.FinishOffset)
+                : playoutStart;
         }
 
-        // Reset/refresh rebuild from a known start; continue must not rewrite time
-        // already covered by items that stay in the database.
-        return result.ClearItems ? playoutStart : currentTime;
+        // Continue must not rewrite time already covered by items that stay in the
+        // database. When the anchor jumped ahead of the last saved finish, start
+        // from that finish so the hole can be filled all the way to the anchor.
+        List<PlayoutItem> kept =
+        [
+            ..existingItems.Where(i => !result.ItemsToRemove.Contains(i.Id)),
+            ..result.AddedItems
+        ];
+
+        // An item that starts at the anchor does not cover a hole before the anchor.
+        if (kept.Any(i => i.StartOffset < currentTime && i.FinishOffset > currentTime))
+        {
+            return currentTime;
+        }
+
+        Option<DateTimeOffset> lastFinish = kept
+            .Where(i => i.StartOffset < currentTime && i.FinishOffset <= currentTime)
+            .Map(i => i.FinishOffset)
+            .OrderByDescending(f => f)
+            .HeadOrNone();
+
+        foreach (DateTimeOffset finish in lastFinish)
+        {
+            if (currentTime - finish > MinimumGap)
+            {
+                return finish;
+            }
+        }
+
+        return result.AddedItems.Count > 0
+            ? result.AddedItems.Max(i => i.FinishOffset)
+            : currentTime;
     }
 
     public static Tuple<PlayoutBuilderState, List<PlayoutItem>> Fill(

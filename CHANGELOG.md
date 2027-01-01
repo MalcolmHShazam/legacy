@@ -10,6 +10,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 - Classic schedules: keep alternate-schedule evenings when a build crosses 00:00 UTC
+- Classic schedules: keep weekend 6 PM blocks across hourly Continue builds when a weekday schedule has fewer items
+- Classic schedules: Continue gap fill starts from the last saved item when the anchor jumped ahead, and fills through to the anchor
 
 ## [26.17.0] - 2026-12-22
 ### Added
